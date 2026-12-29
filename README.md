@@ -578,7 +578,7 @@ curl -X POST http://localhost:3000/outreach/jobs/4410377468/message-recruiter \
 GET /outreach/inbox?limit=20
 ```
 
-Returns recent LinkedIn conversations with sender name, message preview and unread status.
+Returns recent LinkedIn conversations, newest first, with sender name, the last message preview, date and unread status. It scrolls the list until it has `limit` conversations and leaves out sponsored InMail ads. The list doesn't show profile links, so `senderUrl` is empty.
 
 ---
 

@@ -111,10 +111,12 @@ export class ConnectionsService {
       }
 
       // ── Step 2: the invite dialog (optional note) and send ────────────────
-      // It lives inside #interop-outlet's shadow root; only Playwright locators
-      // reach it. The page also has unrelated dialogs (ad feedback with its own
-      // "Enviar"), so scope to the invitation one.
-      const dialog = page.locator('[role="dialog"]:visible').filter({ hasText: /invitaci|invitation/i }).first();
+      // Until 2026-12 it lived in #interop-outlet's shadow root as a
+      // [role="dialog"]; now it's a native <dialog> with no role. Playwright
+      // locators reach both. The page also has unrelated dialogs (ad feedback
+      // with its own "Enviar"), so scope to the invitation one.
+      const DIALOG = ':is([role="dialog"], dialog):visible';
+      const dialog = page.locator(DIALOG).filter({ hasText: /invitaci|invitation/i }).first();
       if (!(await dialog.waitFor({ timeout: 10000 }).then(() => true).catch(() => false))) {
         return { ok: false, message: 'The invite dialog did not open' };
       }
@@ -128,15 +130,17 @@ export class ConnectionsService {
       const button = (re: RegExp) => dialog.locator('button:visible').filter({ hasText: re }).first();
       let send = button(/^\s*(enviar sin nota|send without a note|send without note)\s*$/i);
       if (message) {
-        await button(/a(ñ|n)adir (una )?nota|add a? ?note/i).click({ timeout: 5000 }).catch(() => {});
+        // "Añadir una nota" became a <span> inside an <a> in 2026-12: match the text, not the tag.
+        await dialog.getByText(/^\s*(a(ñ|n)adir (una )?nota|add a? ?note)\s*$/i).first().click({ timeout: 5000 }).catch(() => {});
         await this.delay(500, 800);
-        const note = page.locator('[role="dialog"]:visible textarea').first();
-        if (!(await note.isVisible().catch(() => false))) {
+        // The note box was a <textarea>; since 2026-12 it's a contenteditable <div>.
+        const note = page.locator(`${DIALOG} :is(textarea, [contenteditable="true"])`).first();
+        if (!(await note.waitFor({ timeout: 5000 }).then(() => true).catch(() => false))) {
           return { ok: false, message: 'Could not open the note field in the invite dialog' };
         }
         await note.fill(message.substring(0, 300));
         await this.delay(400, 600);
-        send = page.locator('[role="dialog"]:visible button:visible').filter({ hasText: /^\s*(enviar|send)\s*$/i }).first();
+        send = page.locator(`${DIALOG} button:visible`).filter({ hasText: /^\s*(enviar|send)\s*$/i }).first();
       }
 
       if (!(await send.isVisible().catch(() => false)) || !(await send.isEnabled().catch(() => false))) {

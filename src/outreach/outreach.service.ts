@@ -349,70 +349,9 @@ export class OutreachService {
 
   async readInbox(limit = 20): Promise<InboxMessage[]> {
     await this.session.ensureAuthenticated();
-
-    // ── Primary: Voyager messaging conversations API ───────────────────────
-    const data = await this.voyager.get('messaging/conversations', {
-      keyVersion: 'LEGACY_INBOX',
-      q: 'inbox',
-      count: String(limit),
-    });
-
-    if (data) {
-      const messages = this.parseInboxResponse(data, limit);
-      if (messages.length > 0) {
-        this.logger.log(`Inbox API → ${messages.length} conversations`);
-        return messages;
-      }
-    }
-
-    // ── Fallback: browser scraping ────────────────────────────────────────
-    this.logger.log(`Inbox API miss — opening browser`);
+    // The Voyager messaging/conversations endpoint answers 400 since 2026-11,
+    // so the inbox is read from the messaging page directly.
     return this.readInboxViaBrowser(limit);
-  }
-
-  private parseInboxResponse(data: any, limit: number): InboxMessage[] {
-    const messages: InboxMessage[] = [];
-    const byUrn = this.voyager.buildUrnMap(data);
-    const elements: any[] = data?.data?.elements ?? data?.elements ?? [];
-
-    for (const conv of elements.slice(0, limit)) {
-      try {
-        // Participants (skip self)
-        const participants: any[] = conv.conversationParticipants ?? conv.participants ?? [];
-        const other = participants.find((p: any) => {
-          const m = p?.participantType?.member ?? p?.member ?? p;
-          return m && !m.distance?.value?.includes('SELF');
-        });
-        const member = other?.participantType?.member ?? other?.member ?? other ?? {};
-        const firstName = member?.firstName ?? '';
-        const lastName = member?.lastName ?? '';
-        const senderName = [firstName, lastName].filter(Boolean).join(' ') ||
-          member?.miniProfile?.firstName + ' ' + member?.miniProfile?.lastName ||
-          'Unknown';
-
-        const slug = member?.publicIdentifier ?? member?.miniProfile?.publicIdentifier ?? '';
-        const senderUrl = slug ? `https://www.linkedin.com/in/${slug}` : '';
-
-        // Last event = message preview
-        const events: any[] = conv.events ?? [];
-        const lastEvent = events[0];
-        const msgEvent =
-          lastEvent?.eventContent?.['com.linkedin.voyager.messaging.event.MessageEvent'] ??
-          Object.values(lastEvent?.eventContent ?? {}).find((v: any) => v?.body) as any;
-        const preview: string = msgEvent?.body ?? msgEvent?.subject ?? '';
-
-        const timestamp = conv.lastActivityAt
-          ? new Date(conv.lastActivityAt).toISOString()
-          : null;
-        const unread = (conv.unreadCount ?? 0) > 0;
-
-        if (senderName && senderName !== 'Unknown') {
-          messages.push({ senderName, senderUrl, preview, timestamp, unread });
-        }
-      } catch { /* skip malformed */ }
-    }
-
-    return messages;
   }
 
   private async readInboxViaBrowser(limit: number): Promise<InboxMessage[]> {
@@ -438,31 +377,54 @@ export class OutreachService {
       // anchor on the list's direct <li> children instead. The participant name is
       // in an <h3>, the preview in a <p>. The list does NOT expose the person's
       // profile URL (it would require opening each thread), so senderUrl stays empty.
-      const rows: InboxMessage[] = await page.evaluate((max) => {
-        const lis = Array.from(
-          document.querySelectorAll(
-            'ul[class*="conversations-list"] > li, .msg-conversations-container__conversations-list > li',
-          ),
-        );
-        const out: any[] = [];
-        const seen = new Set<string>();
-        for (const li of lis) {
-          const el = li as HTMLElement;
-          const senderName = (el.querySelector('h3')?.textContent ?? '').replace(/\s+/g, ' ').trim();
-          if (!senderName) continue; // header / placeholder row
-          const preview = (el.querySelector('p')?.textContent ?? '').replace(/\s+/g, ' ').trim();
-          const key = `${senderName}::${preview.slice(0, 60)}`;
-          if (seen.has(key)) continue; // dedupe
-          seen.add(key);
-          const timestamp = el.querySelector('time')?.textContent?.trim() || null;
-          const unread = !!el.querySelector('[class*="unread"], [class*="notification-badge"]');
-          out.push({ senderName, senderUrl: '', preview, timestamp, unread });
-          if (out.length >= max) break;
+      //
+      // The list renders ~20 conversations, loads more as it scrolls and empties
+      // the rows that scroll out of view, so rows are collected on every step.
+      const rows = new Map<string, InboxMessage>();
+      let stale = 0;
+      for (let round = 0; round < 15 && rows.size < limit && stale < 2; round++) {
+        const visible: InboxMessage[] = await page.evaluate(() => {
+          const lis = Array.from(
+            document.querySelectorAll(
+              'ul[class*="conversations-list"] > li, .msg-conversations-container__conversations-list > li',
+            ),
+          );
+          const out: any[] = [];
+          for (const li of lis) {
+            const el = li as HTMLElement;
+            const senderName = (el.querySelector('h3')?.textContent ?? '').replace(/\s+/g, ' ').trim();
+            if (!senderName) continue; // header row, or a row emptied after scrolling past it
+            const preview = (el.querySelector('p')?.textContent ?? '').replace(/\s+/g, ' ').trim();
+            // Sponsored InMail ads sit in the list like conversations ("Patrocinado • ...").
+            if (/^(patrocinado|sponsored|promocionado|promoted)\b/i.test(preview)) continue;
+            const timestamp = el.querySelector('time')?.textContent?.trim() || null;
+            const unread = !!el.querySelector('[class*="unread"], [class*="notification-badge"]');
+            out.push({ senderName, senderUrl: '', preview, timestamp, unread });
+          }
+          return out;
+        });
+        const before = rows.size;
+        for (const m of visible) {
+          const key = `${m.senderName}::${m.preview.slice(0, 60)}`;
+          if (!rows.has(key) && rows.size < limit) rows.set(key, m);
         }
-        return out;
-      }, limit);
+        stale = rows.size === before ? stale + 1 : 0;
+        if (rows.size >= limit) break;
 
-      return rows;
+        // One screen down, not to the bottom, so no row is skipped while emptied.
+        await page.evaluate(() => {
+          let el = document.querySelector(
+            'ul[class*="conversations-list"], .msg-conversations-container__conversations-list',
+          ) as HTMLElement | null;
+          while (el && !(el.scrollHeight > el.clientHeight + 5 && /auto|scroll/.test(getComputedStyle(el).overflowY))) {
+            el = el.parentElement;
+          }
+          if (el) el.scrollTop += el.clientHeight * 0.8;
+        });
+        await this.delay(1200, 2000);
+      }
+
+      return [...rows.values()];
     } finally {
       await page.close();
     }

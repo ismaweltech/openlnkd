@@ -206,6 +206,7 @@ await check('outreach/inbox', async () => {
   const xs = list(await call('GET', '/outreach/inbox'), 'inbox');
   must(xs.length > 0, 'no conversations parsed');
   must(xs.every((m) => m.senderName && typeof m.preview === 'string'), 'conversation without senderName/preview');
+  must(!xs.some((m) => /^(patrocinado|sponsored|promocionado|promoted)\b/i.test(m.preview)), 'a sponsored ad leaked into the inbox');
   return `${xs.length} conversations`;
 });
 
